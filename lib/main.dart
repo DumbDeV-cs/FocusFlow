@@ -11,7 +11,7 @@ abstract final class AppColors {
   static const violetLight = Color(0xFF8B7DFF);
   static const ringViolet = Color(0xFF9C91FF);
   static const ink = Color(0xFF17213B);
-  static const muted = Color(0xFF8992A8);
+  static const muted = Color(0xFF7D869C); // Slightly higher contrast on light surfaces
   static const canvas = Color(0xFFF5F6FC);
   static const reminderBg = Color(0xFFEAE8FF);
   static const teal = Color(0xFF39B89A);
@@ -23,21 +23,26 @@ class FocusFlowApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: AppColors.violet,
+      surface: AppColors.canvas,
+    );
     return MaterialApp(
       title: 'FocusFlow',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
+        colorScheme: scheme,
         scaffoldBackgroundColor: AppColors.canvas,
-        colorScheme: ColorScheme.fromSeed(seedColor: AppColors.violet),
       ),
       home: const HomePage(),
     );
   }
 }
 
+@immutable
 class FocusTask {
-  FocusTask({
+  const FocusTask({
     required this.id,
     required this.title,
     this.done = false,
@@ -45,7 +50,13 @@ class FocusTask {
 
   final String id;
   final String title;
-  bool done;
+  final bool done;
+
+  FocusTask copyWith({String? id, String? title, bool? done}) => FocusTask(
+        id: id ?? this.id,
+        title: title ?? this.title,
+        done: done ?? this.done,
+      );
 
   Map<String, dynamic> toJson() => {'id': id, 'title': title, 'done': done};
 
@@ -56,6 +67,69 @@ class FocusTask {
       );
 }
 
+class FocusStats {
+  const FocusStats({this.focusMinutes = 0, this.sessions = 0});
+
+  final int focusMinutes;
+  final int sessions;
+
+  FocusStats copyWith({int? focusMinutes, int? sessions}) => FocusStats(
+        focusMinutes: focusMinutes ?? this.focusMinutes,
+        sessions: sessions ?? this.sessions,
+      );
+}
+
+class FocusStorage {
+  static const _kFocusMinutes = 'focus_minutes';
+  static const _kSessions = 'sessions';
+  static const _kTasks = 'tasks_json';
+  static const _kDurationMinutes = 'duration_minutes';
+
+  Future<({FocusStats stats, List<FocusTask> tasks, int durationMinutes})> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final stats = FocusStats(
+      focusMinutes: prefs.getInt(_kFocusMinutes) ?? 0,
+      sessions: prefs.getInt(_kSessions) ?? 0,
+    );
+    final durationMinutes = prefs.getInt(_kDurationMinutes) ?? 25;
+
+    final rawTasks = prefs.getString(_kTasks);
+    final tasks = <FocusTask>[];
+    if (rawTasks != null) {
+      try {
+        final decoded = jsonDecode(rawTasks) as List<dynamic>;
+        for (final item in decoded) {
+          if (item is Map<String, dynamic>) {
+            tasks.add(FocusTask.fromJson(item));
+          }
+        }
+      } on FormatException {
+        // Ignore corrupted task payload.
+      }
+    }
+    return (stats: stats, tasks: tasks, durationMinutes: durationMinutes);
+  }
+
+  Future<void> saveStats(FocusStats stats) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kFocusMinutes, stats.focusMinutes);
+    await prefs.setInt(_kSessions, stats.sessions);
+  }
+
+  Future<void> saveTasks(List<FocusTask> tasks) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kTasks,
+      jsonEncode(tasks.map((t) => t.toJson()).toList()),
+    );
+  }
+
+  Future<void> saveDurationMinutes(int minutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kDurationMinutes, minutes);
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -63,21 +137,20 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _durations = [15, 25, 45, 60];
-  static const _kFocusMinutes = 'focus_minutes';
-  static const _kSessions = 'sessions';
-  static const _kTasks = 'tasks_json';
+
+  final FocusStorage _storage = FocusStorage();
+  final TextEditingController _taskController = TextEditingController();
 
   int _durationMinutes = 25;
   Duration _pausedRemaining = const Duration(minutes: 25);
   DateTime? _endTime;
   Timer? _ticker;
+  bool _completionDialogOpen = false;
 
-  int _focusMinutes = 0;
-  int _sessions = 0;
-  final List<FocusTask> _tasks = [];
-  final TextEditingController _taskController = TextEditingController();
+  FocusStats _stats = const FocusStats();
+  List<FocusTask> _tasks = const [];
 
   bool get _running => _endTime != null;
 
@@ -104,60 +177,41 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadState();
   }
 
-  Future<void> _loadState() async {
-    final prefs = await SharedPreferences.getInstance();
-    final rawTasks = prefs.getString(_kTasks);
-    final decodedTasks = <FocusTask>[];
-    if (rawTasks != null) {
-      try {
-        final list = jsonDecode(rawTasks) as List<dynamic>;
-        for (final item in list) {
-          decodedTasks.add(FocusTask.fromJson(item as Map<String, dynamic>));
-        }
-      } catch (_) {
-        // Ignore malformed saved tasks.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+      _ticker?.cancel();
+      _ticker = null;
+    } else if (state == AppLifecycleState.resumed && _running) {
+      if (_remaining == Duration.zero) {
+        _completeSession();
+      } else {
+        _startTicker();
+        setState(() {});
       }
     }
+  }
 
+  Future<void> _loadState() async {
+    final loaded = await _storage.load();
     if (!mounted) return;
+    final validDuration =
+        _durations.contains(loaded.durationMinutes) ? loaded.durationMinutes : 25;
     setState(() {
-      _focusMinutes = prefs.getInt(_kFocusMinutes) ?? 0;
-      _sessions = prefs.getInt(_kSessions) ?? 0;
-      _tasks
-        ..clear()
-        ..addAll(decodedTasks);
+      _stats = loaded.stats;
+      _tasks = loaded.tasks;
+      if (!_running) {
+        _durationMinutes = validDuration;
+        _pausedRemaining = Duration(minutes: validDuration);
+      }
     });
   }
 
-  Future<void> _saveStats() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_kFocusMinutes, _focusMinutes);
-    await prefs.setInt(_kSessions, _sessions);
-  }
-
-  Future<void> _saveTasks() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      _kTasks,
-      jsonEncode(_tasks.map((t) => t.toJson()).toList()),
-    );
-  }
-
-  void _toggleTimer() {
-    if (_running) {
-      _pausedRemaining = _remaining;
-      _endTime = null;
-      _ticker?.cancel();
-      setState(() {});
-      return;
-    }
-
-    final startFrom =
-        _pausedRemaining == Duration.zero ? Duration(minutes: _durationMinutes) : _pausedRemaining;
-    _endTime = DateTime.now().add(startFrom);
+  void _startTicker() {
     _ticker?.cancel();
     _ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (!mounted) return;
@@ -167,26 +221,49 @@ class _HomePageState extends State<HomePage> {
         setState(() {});
       }
     });
+  }
+
+  void _toggleTimer() {
+    if (_running) {
+      _pausedRemaining = _remaining;
+      _endTime = null;
+      _ticker?.cancel();
+      _ticker = null;
+      setState(() {});
+      return;
+    }
+
+    final startFrom = _pausedRemaining == Duration.zero
+        ? Duration(minutes: _durationMinutes)
+        : _pausedRemaining;
+    _endTime = DateTime.now().add(startFrom);
+    _startTicker();
     setState(() {});
   }
 
-  void _completeSession() {
+  Future<void> _completeSession() async {
     _ticker?.cancel();
-    _endTime = null;
-    _pausedRemaining = Duration(minutes: _durationMinutes);
+    _ticker = null;
     final completedMinutes = _durationMinutes;
 
     setState(() {
-      _sessions++;
-      _focusMinutes += completedMinutes;
+      _endTime = null;
+      _pausedRemaining = Duration(minutes: completedMinutes);
+      _stats = _stats.copyWith(
+        sessions: _stats.sessions + 1,
+        focusMinutes: _stats.focusMinutes + completedMinutes,
+      );
     });
-    _saveStats();
 
-    showDialog<void>(
+    await _storage.saveStats(_stats);
+    if (!mounted || _completionDialogOpen) return;
+
+    _completionDialogOpen = true;
+    await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Session complete! 🎉'),
-        content: Text('You focused for $completedMinutes minutes. Take a little break!'),
+        title: const Text('Session complete!'),
+        content: Text('You focused for $completedMinutes minutes. Take a short break.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -195,10 +272,12 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     );
+    _completionDialogOpen = false;
   }
 
   void _resetTimer() {
     _ticker?.cancel();
+    _ticker = null;
     setState(() {
       _endTime = null;
       _pausedRemaining = Duration(minutes: _durationMinutes);
@@ -207,48 +286,56 @@ class _HomePageState extends State<HomePage> {
 
   void _chooseDuration(int minutes) {
     _ticker?.cancel();
+    _ticker = null;
     setState(() {
       _durationMinutes = minutes;
       _endTime = null;
       _pausedRemaining = Duration(minutes: minutes);
     });
+    _storage.saveDurationMinutes(minutes);
   }
 
   void _addTask() {
     final value = _taskController.text.trim();
     if (value.isEmpty) return;
+    final task = FocusTask(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      title: value,
+    );
     setState(() {
-      _tasks.add(
-        FocusTask(
-          id: DateTime.now().microsecondsSinceEpoch.toString(),
-          title: value,
-        ),
-      );
+      _tasks = [..._tasks, task];
       _taskController.clear();
     });
-    _saveTasks();
-    FocusScope.of(context).unfocus();
+    _storage.saveTasks(_tasks);
   }
 
   void _toggleTask(String id, bool done) {
-    final task = _tasks.where((t) => t.id == id).firstOrNull;
-    if (task == null) return;
-    setState(() => task.done = done);
-    _saveTasks();
+    setState(() {
+      _tasks = [
+        for (final t in _tasks)
+          if (t.id == id) t.copyWith(done: done) else t,
+      ];
+    });
+    _storage.saveTasks(_tasks);
   }
 
   void _removeTask(String id) {
-    setState(() => _tasks.removeWhere((t) => t.id == id));
-    _saveTasks();
+    setState(() {
+      _tasks = _tasks.where((t) => t.id != id).toList();
+    });
+    _storage.saveTasks(_tasks);
   }
 
   void _clearCompletedTasks() {
-    setState(() => _tasks.removeWhere((t) => t.done));
-    _saveTasks();
+    setState(() {
+      _tasks = _tasks.where((t) => !t.done).toList();
+    });
+    _storage.saveTasks(_tasks);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
     _taskController.dispose();
     super.dispose();
@@ -257,6 +344,7 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final doneCount = _tasks.where((t) => t.done).length;
+    final totalMinutes = _stats.focusMinutes;
 
     return Scaffold(
       body: SafeArea(
@@ -266,7 +354,7 @@ class _HomePageState extends State<HomePage> {
             child: ListView(
               padding: const EdgeInsets.all(22),
               children: [
-                _HeaderBar(),
+                const _HeaderBar(),
                 const SizedBox(height: 28),
                 const Text(
                   'Make today count.',
@@ -288,14 +376,14 @@ class _HomePageState extends State<HomePage> {
                   children: [
                     _StatCard(
                       label: 'FOCUS TIME',
-                      value: '${_focusMinutes ~/ 60}h ${_focusMinutes % 60}m',
+                      value: '${totalMinutes ~/ 60}h ${totalMinutes % 60}m',
                       icon: Icons.bolt,
                       color: AppColors.violet,
                     ),
                     const SizedBox(width: 10),
                     _StatCard(
                       label: 'SESSIONS',
-                      value: '$_sessions',
+                      value: '${_stats.sessions}',
                       icon: Icons.track_changes,
                       color: AppColors.teal,
                     ),
@@ -370,6 +458,8 @@ class _HomePageState extends State<HomePage> {
 }
 
 class _HeaderBar extends StatelessWidget {
+  const _HeaderBar();
+
   @override
   Widget build(BuildContext context) {
     return Row(
@@ -620,19 +710,19 @@ class _TimerCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              SizedBox(
-                height: 51,
-                width: 52,
-                child: OutlinedButton(
-                  onPressed: onReset,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.white,
-                    side: BorderSide(color: Colors.white.withValues(alpha: .2)),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                  ),
-                  child: const Tooltip(
-                    message: 'Reset timer',
-                    child: Icon(Icons.refresh_rounded),
+              Tooltip(
+                message: 'Reset timer',
+                child: SizedBox(
+                  height: 51,
+                  width: 52,
+                  child: OutlinedButton(
+                    onPressed: onReset,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: BorderSide(color: Colors.white.withValues(alpha: .2)),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    ),
+                    child: const Icon(Icons.refresh_rounded),
                   ),
                 ),
               ),
@@ -726,19 +816,19 @@ class _TasksCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              SizedBox(
-                height: 47,
-                width: 47,
-                child: FilledButton(
-                  onPressed: onAdd,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.ink,
-                    padding: EdgeInsets.zero,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  ),
-                  child: const Tooltip(
-                    message: 'Add task',
-                    child: Icon(Icons.add_rounded, color: Colors.white),
+              Tooltip(
+                message: 'Add task',
+                child: SizedBox(
+                  height: 47,
+                  width: 47,
+                  child: FilledButton(
+                    onPressed: onAdd,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppColors.ink,
+                      padding: EdgeInsets.zero,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    child: const Icon(Icons.add_rounded, color: Colors.white),
                   ),
                 ),
               ),
